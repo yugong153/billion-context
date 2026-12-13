@@ -1,16 +1,22 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 <#
-  bili-window-sync.ps1   (PowerShell 5.1 / 7 通用)
+  bili-window-sync.ps1   (PowerShell 5.1 / 7)
   ------------------------------------------------------------------
-  把本地 llama-server 的真实 n_ctx 同步进 billion-context 配置：
-    1) providers["http://127.0.0.1:<port>"].models 里声明当前模型
-    2) compress.modelContextLimit 对齐真实 n_ctx
-    3) 只在真正变化时备份 + 写盘 + 热重载（幂等）
+  Push the real n_ctx of a local llama-server into billion-context:
+    1) declare the served model under providers["http://127.0.0.1:<port>"].models
+    2) line compress.modelContextLimit up with that n_ctx
+    3) only on a real change: backup + write + hot reload (idempotent)
 
-  只做「改数字 / 插一条模型条目」的文本级编辑，不整体重写 JSON，
-  因此不会破坏格式、不会把 ["read"] 这种单元素数组写成字符串。
+  Edits are textual (digits replaced, one model entry inserted); the JSON is
+  never re-serialised, so a single-element array such as ["read"] stays an
+  array and key order is preserved.
 
-  用法：powershell -NoProfile -ExecutionPolicy Bypass -File bili-window-sync.ps1
+  Kept pure ASCII on purpose: Windows PowerShell 5.1 decodes BOM-less UTF-8 as
+  ANSI, so any non-ASCII byte in this file would break parsing on a stock box.
+
+  Usage:
+    powershell -NoProfile -ExecutionPolicy Bypass -File bili-window-sync.ps1
+    powershell ... -UpstreamPort 8080 -BiliPort 18787
 #>
 [CmdletBinding()]
 param(
@@ -27,7 +33,7 @@ $script:Utf8 = New-Object System.Text.UTF8Encoding($false)
 
 function Write-SyncLog {
     param([string]$Message, [string]$Level = 'info')
-    # debug = 心跳（如「已同步」）：Quiet 模式下不打印也不落盘，避免刷爆日志
+    # debug = heartbeat (e.g. "in sync"): never printed and never logged in Quiet mode
     if ($Level -eq 'debug') {
         if (-not $Quiet) { Write-Host ('{0} [debug] {1}' -f (Get-Date -Format 'HH:mm:ss'), $Message) }
         return
@@ -77,10 +83,10 @@ function Get-LineIndent {
 
 function Invoke-WindowSync {
 
-    # ---------- 1. 探测本地推理服务 ----------
+    # ---------- 1. probe the local inference server ----------
     $base = "http://127.0.0.1:$UpstreamPort"
     try { $props = Invoke-RestMethod -Uri "$base/props" -TimeoutSec 5 }
-    catch { Write-SyncLog "上游 $base 不可达，跳过（不改配置）" 'debug'; return }
+    catch { Write-SyncLog "upstream $base unreachable, nothing to do" 'debug'; return }
 
     $nCtx = 0
     $dg = $props.default_generation_settings
@@ -89,11 +95,11 @@ function Invoke-WindowSync {
     if ($props.model_path) { $modelPath = [string]$props.model_path }
 
     if ($nCtx -le 0 -or [string]::IsNullOrWhiteSpace($modelPath)) {
-        Write-SyncLog "上游 $base 未返回有效 n_ctx / model_path，跳过" 'warn'; return
+        Write-SyncLog "upstream $base returned no usable n_ctx / model_path, skip" 'warn'; return
     }
 
     if (-not (Test-Path -LiteralPath $ConfigPath)) {
-        Write-SyncLog "配置文件不存在：$ConfigPath" 'error'; return
+        Write-SyncLog "config not found: $ConfigPath" 'error'; return
     }
 
     $raw = [System.IO.File]::ReadAllText($ConfigPath, [System.Text.Encoding]::UTF8)
@@ -136,13 +142,13 @@ function Invoke-WindowSync {
 
     $blk = Get-ProviderBlock -Text $raw
     if ($null -eq $blk) {
-        Write-SyncLog "配置里没有 provider 键 $keyLit，请先在 bili 配置页加一次该地址" 'warn'; return
+        Write-SyncLog "no provider key $keyLit in config; add that baseUrl once in the bili config page first" 'warn'; return
     }
     if ($blk.ModelsClose -lt 0 -or $blk.CompressClose -lt 0) {
-        Write-SyncLog "provider 块缺少 models 或 compress 段，请先在配置页补一次" 'warn'; return
+        Write-SyncLog "provider block lacks a models or compress section; add it once in the config page first" 'warn'; return
     }
 
-    # ---------- 2. compress.modelContextLimit 对齐 ----------
+    # ---------- 2. line up compress.modelContextLimit ----------
     $curLimit = $null
     $compressBody = $raw.Substring($blk.CompressOpen, $blk.CompressClose - $blk.CompressOpen + 1)
     $limitMatch = [regex]::Match($compressBody, '"modelContextLimit"\s*:\s*(\d+)')
@@ -155,15 +161,15 @@ function Invoke-WindowSync {
             $blk = Get-ProviderBlock -Text $raw
         }
     } else {
-        Write-SyncLog "compress 段里没有 modelContextLimit 键，跳过该项（不会自动插入）" 'warn'
+        Write-SyncLog "compress section has no modelContextLimit key, skipping that item (never inserted)" 'warn'
     }
 
-    # ---------- 3. 模型声明 / context 对齐 ----------
+    # ---------- 3. model declaration / context ----------
     $modelsBody = $raw.Substring($blk.ModelsOpen, $blk.ModelsClose - $blk.ModelsOpen + 1)
     $mPos = $modelsBody.IndexOf($modelKeyLit)
 
     if ($mPos -lt 0) {
-        # 未声明：插一条
+        # not declared yet: insert one entry
         $indent = Get-LineIndent -Text $raw -AfterIndex $blk.ModelsOpen -Fallback '        '
         $entry = '"' + $escModel + '": { "context": ' + $nCtx + ', "output": ' + $outTok + ' }'
         $inner = $raw.Substring($blk.ModelsOpen + 1, $blk.ModelsClose - $blk.ModelsOpen - 1)
@@ -173,7 +179,7 @@ function Invoke-WindowSync {
             $snippet = "`r`n" + $indent + $entry + ','
         }
         $raw = $raw.Insert($blk.ModelsOpen + 1, $snippet)
-        [void]$changes.Add("声明模型 $(Split-Path -Leaf $modelPath)（context=$nCtx, output=$outTok）")
+        [void]$changes.Add("declared $(Split-Path -Leaf $modelPath) (context=$nCtx, output=$outTok)")
     } else {
         $objOpen = $modelsBody.IndexOf('{', $mPos)
         $objClose = Find-MatchingBrace -Text $modelsBody -OpenIndex $objOpen
@@ -188,7 +194,7 @@ function Invoke-WindowSync {
             }
         } else {
             $newObj = $obj.Insert(1, ' "context": ' + $nCtx + ',')
-            [void]$changes.Add("补 context = $nCtx")
+            [void]$changes.Add("added context = $nCtx")
         }
         if ($newObj -ne $obj) {
             $absOpen = $blk.ModelsOpen + $objOpen
@@ -197,29 +203,29 @@ function Invoke-WindowSync {
     }
 
     if ($raw -eq $original) {
-        Write-SyncLog ("已同步（" + (Split-Path -Leaf $modelPath) + ", n_ctx=$nCtx）") 'debug'
+        Write-SyncLog ("in sync (" + (Split-Path -Leaf $modelPath) + ", n_ctx=$nCtx)") 'debug'
         return
     }
 
-    # ---------- 4. 校验 → 备份 → 写盘 ----------
+    # ---------- 4. validate -> backup -> write ----------
     try { $null = $raw | ConvertFrom-Json }
     catch {
-        Write-SyncLog "生成的 JSON 校验失败，已放弃写入：$($_.Exception.Message)" 'error'; return
+        Write-SyncLog "generated JSON failed validation, write aborted: $($_.Exception.Message)" 'error'; return
     }
 
     $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
     try { Copy-Item -LiteralPath $ConfigPath -Destination "$ConfigPath.bak-$stamp" -Force }
-    catch { Write-SyncLog "备份失败，放弃写入：$($_.Exception.Message)" 'error'; return }
+    catch { Write-SyncLog "backup failed, write aborted: $($_.Exception.Message)" 'error'; return }
 
     [System.IO.File]::WriteAllText($ConfigPath, $raw, $script:Utf8)
-    Write-SyncLog ('配置已更新：' + ($changes -join '；'))
+    Write-SyncLog ('config updated: ' + ($changes -join '; '))
 
-    # ---------- 5. 热重载 ----------
+    # ---------- 5. hot reload ----------
     try {
         $r = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:$BiliPort/__bili/config/reload" -TimeoutSec 10
-        Write-SyncLog ('热重载 ok：' + ($r | ConvertTo-Json -Compress -Depth 4))
+        Write-SyncLog ('reload ok: ' + ($r | ConvertTo-Json -Compress -Depth 4))
     } catch {
-        Write-SyncLog "热重载失败（bili 可能未启动，配置已落盘，下次启动生效）：$($_.Exception.Message)" 'warn'
+        Write-SyncLog "reload failed (bili may be down; config is on disk and applies on next start): $($_.Exception.Message)" 'warn'
     }
 }
 
