@@ -1,15 +1,17 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 <#
   bili-window-sync-watch.ps1
   ------------------------------------------------------------------
-  常驻守护：每 N 秒探测一次 llama-server 的 /props，一旦模型或 n_ctx 变了
-  就调用 bili-window-sync.ps1 同步配置并热重载 bili。
+  Long-running guard: poll llama-server's /props every N seconds and, when the
+  served model or its n_ctx changed, call bili-window-sync.ps1 to patch the
+  bili config and hot-reload it.
 
-  为什么需要常驻而不是只挂一次启动：
-  LocModel 里切模型 / 改上下文，会重启 llama-server（新进程、新 -c），
-  只在开机跑一次同步会立刻失配。这里按「实际 /props」收敛，跟谁拉起进程无关。
+  Why a watcher instead of a one-shot at logon:
+  switching models or context in LocModel / LM Studio restarts llama-server
+  (new process, new -c), so a single boot-time sync goes stale immediately.
+  This converges on whatever /props actually reports, no matter who spawned it.
 
-  手动跑：powershell -NoProfile -File bili-window-sync-watch.ps1
+  Manual run: powershell -NoProfile -File bili-window-sync-watch.ps1
 #>
 [CmdletBinding()]
 param(
@@ -20,9 +22,9 @@ param(
 )
 
 $syncScript = Join-Path $PSScriptRoot 'bili-window-sync.ps1'
-if (-not (Test-Path -LiteralPath $syncScript)) { throw "缺少 $syncScript" }
+if (-not (Test-Path -LiteralPath $syncScript)) { throw "missing $syncScript" }
 
-# 单实例：已有一个守护在跑就直接退出
+# single instance: bail out if a watcher is already running
 $created = $false
 $mutex = [System.Threading.Mutex]::new($true, 'BiliWindowSyncWatcher', [ref]$created)
 if (-not $created) { return }

@@ -1,5 +1,8 @@
 # Windows：让 billion-context 的窗口跟随本地 llama-server
 
+> 脚本本体（三个 `.ps1` 与 `start-watch.vbs`）全部是**纯 ASCII**，以避免 Windows
+> PowerShell 5.1 的代码页问题；说明文字才是中文。
+
 ## 问题
 
 bili 解析模型窗口是一套阶梯：客户端上报的 `x-bili-plugin-context-window` →
@@ -59,9 +62,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File install-task.ps1 -Uninstall
 
 1. **机器上没有独立 PowerShell 7 时**，`pwsh` 可能只是某个工具的私有解释器，
    计划任务找不到它 → 一律指向 `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`。
-2. **PowerShell 5.1 读无 BOM 的 UTF-8 会按 ANSI 解码**，中文注释变乱码进而报语法错。
-   仓库里三个 `.ps1` 已存为 **UTF-8 with BOM**；你改完再用编辑器存盘时，记得保留 BOM，
-   否则 `powershell.exe` 跑起来会向后乱码。
+2. **PowerShell 5.1 按 ANSI 解码无 BOM 的 UTF-8**：非 ASCII 字节会被误读，
+   GBK 双字节的尾字节甚至可能落在 `\` / `{` 上而弄坏转义。因此三个 `.ps1`
+   保持纯 ASCII（注释也用英文）。你若要加中文注释，请把文件存成
+   **UTF-8 with BOM**，否则在 stock Windows 上会语法报错。
 3. **`New-Object System.Threading.Mutex($true,$name)` 三参形式在 5.1 不可用**
    → 用 `[System.Threading.Mutex]::new(...)`。
 
