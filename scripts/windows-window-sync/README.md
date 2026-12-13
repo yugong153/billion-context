@@ -1,0 +1,83 @@
+# Windows：让 billion-context 的窗口跟随本地 llama-server
+
+## 问题
+
+bili 解析模型窗口是一套阶梯：客户端上报的 `x-bili-plugin-context-window` →
+路由配置 `providers.<baseUrl>.models.<model>.context` → models.dev 注册表 →
+内置表 → 全局 `modelContextLimit`（默认 200000）。
+
+它**不读** llama-server 的 `/props`（dist 里对 `default_generation_settings` 零命中），
+而 DSH 这类客户端也不会上报窗口（日志原文：`sent no context window`）。
+
+结果：在 LocModel / LM Studio 里换模型或改 `-c` 之后，bili 仍按旧数字分配预算，
+于是窗口高估 → 上游 413 / preflight 失败 / 压缩净亏。
+
+## 做法
+
+轮询 `/props`，把真实的 `n_ctx` 与 `model_path` 写进配置：
+
+- `providers["http://127.0.0.1:<port>"].models["<model_path>"].context`
+- `compress.modelContextLimit`
+
+只在**真的变了**的时候备份 + 写盘 + `POST /__bili/config/reload`，所以常驻轮询不刷盘。
+
+编辑是**文本级**的（只替换数字、插一条模型条目），不会把 `["read"]` 这种单元素数组
+重写成字符串，也不会重排键顺序。写盘前先用 `ConvertFrom-Json` 自检，失败就放弃。
+
+## 文件
+
+| 文件 | 作用 |
+| --- | --- |
+| `bili-window-sync.ps1` | 单次同步，幂等 |
+| `bili-window-sync-watch.ps1` | 常驻守护，10 秒一轮，Mutex 单实例 |
+| `start-watch.vbs` | 无窗口启动器（给计划任务用） |
+| `install-task.ps1` | 注册 / 卸载登录触发的计划任务 |
+
+## 安装
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File install-task.ps1
+```
+
+卸载：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File install-task.ps1 -Uninstall
+```
+
+## 参数
+
+| 参数 | 默认 | 说明 |
+| --- | --- | --- |
+| `-UpstreamPort` | 8686 | llama-server 端口 |
+| `-BiliPort` | 18788 | bili 的 OpenAI 兼容入口端口（不是 Web UI 端口） |
+| `-ConfigPath` | `~/.config/billion-context/billion-context.json` | 配置路径 |
+| `-MaxOutputTokens` | 16384 | 写进模型条目的 `output` 上限 |
+| `-Quiet` | 关 | 不打印心跳，只记真变化 |
+
+## 三个 Windows 上的坑（脚本里都已处理）
+
+1. **机器上没有独立 PowerShell 7 时**，`pwsh` 可能只是某个工具的私有解释器，
+   计划任务找不到它 → 一律指向 `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`。
+2. **PowerShell 5.1 读无 BOM 的 UTF-8 会按 ANSI 解码**，中文注释变乱码进而报语法错
+   → 三个 `.ps1` 必须以 **UTF-8 with BOM** 存盘。
+3. **`New-Object System.Threading.Mutex($true,$name)` 三参形式在 5.1 不可用**
+   → 用 `[System.Threading.Mutex]::new(...)`。
+
+## 验证
+
+```powershell
+# 幂等：连跑两次，第二次不该写盘
+powershell -NoProfile -File bili-window-sync.ps1
+
+# 自愈：手动把 models.<model>.context 改坏，10 秒内应被改回并热重载
+```
+
+日志：`~/.local/state/billion-context/window-sync.log`（超过 1MB 自动轮转一份 `.1`）。
+
+## 边界
+
+- 只碰本地那一个 provider 键内的 `models` 与 `compress.modelContextLimit`；
+  其它 provider 段和压缩策略（增长门 / 压力门 / `preserve*`）不动。
+- 上游没起来时直接跳过，不会把配置写坏。
+- 目标 provider 键必须先在 bili 配置页存在一次——脚本只补模型条目，不新建整段。
