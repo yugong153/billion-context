@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
   bili-window-sync.ps1   (PowerShell 5.1 / 7 通用)
   ------------------------------------------------------------------

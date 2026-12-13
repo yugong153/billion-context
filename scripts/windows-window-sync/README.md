@@ -59,8 +59,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File install-task.ps1 -Uninstall
 
 1. **机器上没有独立 PowerShell 7 时**，`pwsh` 可能只是某个工具的私有解释器，
    计划任务找不到它 → 一律指向 `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`。
-2. **PowerShell 5.1 读无 BOM 的 UTF-8 会按 ANSI 解码**，中文注释变乱码进而报语法错
-   → 三个 `.ps1` 必须以 **UTF-8 with BOM** 存盘。
+2. **PowerShell 5.1 读无 BOM 的 UTF-8 会按 ANSI 解码**，中文注释变乱码进而报语法错。
+   仓库里三个 `.ps1` 已存为 **UTF-8 with BOM**；你改完再用编辑器存盘时，记得保留 BOM，
+   否则 `powershell.exe` 跑起来会向后乱码。
 3. **`New-Object System.Threading.Mutex($true,$name)` 三参形式在 5.1 不可用**
    → 用 `[System.Threading.Mutex]::new(...)`。
 
