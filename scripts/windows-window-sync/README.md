@@ -2,6 +2,9 @@
 
 > 脚本本体（三个 `.ps1` 与 `start-watch.vbs`）全部是**纯 ASCII**，以避免 Windows
 > PowerShell 5.1 的代码页问题；说明文字才是中文。
+>
+> 适用于 **DSH 桌面端以 bundle 方式挂载 bili、上游是本地 llama-server** 这类组合：
+> 客户端与代理都不对齐窗口，于是模型换了、预算没换。
 
 ## 问题
 
@@ -14,6 +17,40 @@ bili 解析模型窗口是一套阶梯：客户端上报的 `x-bili-plugin-conte
 
 结果：在 LocModel / LM Studio 里换模型或改 `-c` 之后，bili 仍按旧数字分配预算，
 于是窗口高估 → 上游 413 / preflight 失败 / 压缩净亏。
+
+## 复现环境（DSH 场景）
+
+- DSH 桌面端，bili 以 bundle 挂载（`dsh.bundle.patch.yml` 把宿主的
+  `compaction-basic.auto` 置 false、停用 `command-compact`，压缩全部交给 bili 的
+  `compress` 工具）
+- billion-context 0.1.219，代理在 `18788`
+- LocModel 拉起 `llama-server -c 131072 --jinja -fa on ...`，在 `8686`
+
+两条日志就能看出分工：
+
+```
+[route] no provider route matched ... -- its per-provider settings are IGNORED
+agent=dsh sent no context window
+```
+
+第一行：模型没在对应 provider 的 `models` 里声明，那一整段 per-provider 设置被忽略；
+第二行：拿不到客户端上报的窗口。于是落到全局默认（`maxContextLimit` 的 75%、
+`nudgeGrowthTokens` 50000），和实际的 `-c 131072` 完全脸脱钩。
+
+此时表象不是报错，而是“自动压缩好像没了”：增长门和压力门都按一个偏小的窗口算，
+永远不触发；而一旦真的触发，摘要又比省下来的还贵。
+
+## 根治 vs 权宜
+
+真正的修法只有两条，任选其一：
+
+1. **客户端发头**：DSH 手里已经有 `contextWindow: 131072`（`cordis.patch.yml` 里 8686 那条），
+   却没发 `x-bili-plugin-context-window`；
+2. **bili 读上游**：探测 `/props` 的 `default_generation_settings.n_ctx`（llama.cpp 系都有）。
+
+两条都不在本目录的改动范围内，所以这里只是个**外部补齐**：
+只把“真实窗口”这一事实写进配置，不碰压缩策略（增长门 / 压力门 / `preserve*`）。
+上游若要收编，建议做成上面第 2 条。
 
 ## 做法
 
