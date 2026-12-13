@@ -50,7 +50,7 @@ Start-Sleep -Seconds 6
 
 $alive = Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
     Where-Object { $_.CommandLine -like '*bili-window-sync-watch.ps1*' }
-if ($alive) { Write-Host "守护进程在跑（PID $(($alive | ForEach-Object { $_.ProcessId }) -join ','））" }
+if ($alive) { Write-Host "守护进程在跑（PID $(($alive | ForEach-Object { $_.ProcessId }) -join ',')）" }
 else { Write-Host '警告：守护进程没起来，手动跑 vbs 看报错' }
 
 Get-ScheduledTask -TaskName $taskName | Select-Object TaskName, State | Format-Table -AutoSize
