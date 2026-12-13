@@ -4,7 +4,7 @@
   ------------------------------------------------------------------
   Push the real n_ctx of a local llama-server into billion-context:
     1) declare the served model under providers["http://127.0.0.1:<port>"].models
-    2) line compress.modelContextLimit up with that n_ctx
+    2) line compress.modelContextLimit up with that n_ctx (optionally scaled)
     3) only on a real change: backup + write + hot reload (idempotent)
 
   Edits are textual (digits replaced, one model entry inserted); the JSON is
@@ -16,7 +16,7 @@
 
   Usage:
     powershell -NoProfile -ExecutionPolicy Bypass -File bili-window-sync.ps1
-    powershell ... -UpstreamPort 8080 -BiliPort 18787
+    powershell ... -UpstreamPort 8080 -BiliPort 18787 -WindowScalePct 85
 #>
 [CmdletBinding()]
 param(
@@ -24,6 +24,12 @@ param(
     [int]$BiliPort = 18788,
     [string]$ConfigPath = (Join-Path $env:USERPROFILE '.config\billion-context\billion-context.json'),
     [int]$MaxOutputTokens = 16384,
+    # bili estimates tokens well below what llama-server actually counts (measured:
+    # ~103k estimated outbound vs 135.6k n_ctx reported for the same request, i.e.
+    # ~31% low), so judge against a scaled-down window. Only
+    # compress.modelContextLimit is scaled; models.<m>.context keeps the real
+    # n_ctx. Override the default with env var BILI_WINDOW_SCALE_PCT.
+    [int]$WindowScalePct = $(if ($env:BILI_WINDOW_SCALE_PCT) { [int]$env:BILI_WINDOW_SCALE_PCT } else { 100 }),
     [switch]$Quiet
 )
 
@@ -109,6 +115,8 @@ function Invoke-WindowSync {
     $escModel = $modelPath.Replace('\', '\\')
     $modelKeyLit = '"' + $escModel + '"'
 
+    # the number bili judges "too big yet?" against, shrunk to absorb its undercount
+    $limit = [int][Math]::Round($nCtx * $WindowScalePct / 100)
     $outTok = [Math]::Min($MaxOutputTokens, [Math]::Max(1024, [int][Math]::Floor($nCtx / 4)))
     $changes = New-Object System.Collections.ArrayList
 
@@ -154,10 +162,10 @@ function Invoke-WindowSync {
     $limitMatch = [regex]::Match($compressBody, '"modelContextLimit"\s*:\s*(\d+)')
     if ($limitMatch.Success) {
         $curLimit = [int]$limitMatch.Groups[1].Value
-        if ("$curLimit" -ne "$nCtx") {
-            $newBody = [regex]::Replace($compressBody, '"modelContextLimit"\s*:\s*\d+', ('"modelContextLimit": ' + $nCtx), 1)
+        if ("$curLimit" -ne "$limit") {
+            $newBody = [regex]::Replace($compressBody, '"modelContextLimit"\s*:\s*\d+', ('"modelContextLimit": ' + $limit), 1)
             $raw = $raw.Remove($blk.CompressOpen, $compressBody.Length).Insert($blk.CompressOpen, $newBody)
-            [void]$changes.Add("modelContextLimit $curLimit -> $nCtx")
+            [void]$changes.Add("modelContextLimit $curLimit -> $limit (n_ctx=$nCtx, scale=$WindowScalePct%)")
             $blk = Get-ProviderBlock -Text $raw
         }
     } else {
@@ -203,7 +211,7 @@ function Invoke-WindowSync {
     }
 
     if ($raw -eq $original) {
-        Write-SyncLog ("in sync (" + (Split-Path -Leaf $modelPath) + ", n_ctx=$nCtx)") 'debug'
+        Write-SyncLog ("in sync (" + (Split-Path -Leaf $modelPath) + ", n_ctx=$nCtx, limit=$limit)") 'debug'
         return
     }
 
